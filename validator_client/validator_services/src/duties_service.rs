@@ -1486,9 +1486,11 @@ async fn fill_in_selection_proofs<S: ValidatorStore + 'static, T: SlotClock + 's
 
             // for distributed case that uses the selections_endpoint
             if duties_service.selection_proof_config.selections_endpoint {
+                // Drop duties whose slot has already passed: too late to aggregate for them.
                 let pending_duties = relevant_duties
                     .into_values()
                     .flatten()
+                    .filter(|duty| duty.slot >= lookahead_slot)
                     .collect::<Vec<_>>();
 
                 if pending_duties.is_empty() {
