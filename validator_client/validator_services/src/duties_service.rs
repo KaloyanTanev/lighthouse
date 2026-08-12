@@ -1427,10 +1427,6 @@ async fn fill_in_selection_proofs<S: ValidatorStore + 'static, T: SlotClock + 's
     // of selection proofs and insert them into the duties service `attesters` map.
     let slot_clock = &duties_service.slot_clock;
 
-    // Create a HashMap for BeaconCommitteeSelection to match the duty later for distributed case involving middleware
-    let mut selection_hashmap = HashMap::new();
-    let mut call_selection_endpoint = false;
-
     while !duties_by_slot.is_empty() {
         if let Some(duration) = slot_clock.duration_to_next_slot() {
             sleep(
@@ -1446,7 +1442,26 @@ async fn fill_in_selection_proofs<S: ValidatorStore + 'static, T: SlotClock + 's
 
             let lookahead_slot = current_slot + selection_lookahead;
 
-            let relevant_duties = if duties_service.selection_proof_config.parallel_sign {
+            let relevant_duties = if duties_service.selection_proof_config.selections_endpoint {
+                // The middleware returns combined selection proofs for the whole batch in
+                // one call, so apply them to every remaining duty as soon as the call is due:
+                // beacon committee subscriptions are sent 3-32 slots ahead of the duty and
+                // must know `is_aggregator` by then. Comparing against the batch's epoch
+                // start (rather than `lookahead_slot % slots_per_epoch == 0`) also covers
+                // batches whose epoch already started, e.g. at startup or after a re-org.
+                let selections_call_due =
+                    duties_by_slot.keys().next().is_some_and(|first_duty_slot| {
+                        let epoch_start_slot = first_duty_slot
+                            .epoch(S::E::slots_per_epoch())
+                            .start_slot(S::E::slots_per_epoch());
+                        lookahead_slot >= epoch_start_slot
+                    });
+                if selections_call_due {
+                    std::mem::take(&mut duties_by_slot)
+                } else {
+                    BTreeMap::new()
+                }
+            } else if duties_service.selection_proof_config.parallel_sign {
                 // Remove old slot duties and only keep current duties in distributed mode
                 duties_by_slot
                     .remove(&lookahead_slot)
@@ -1471,39 +1486,41 @@ async fn fill_in_selection_proofs<S: ValidatorStore + 'static, T: SlotClock + 's
 
             // for distributed case that uses the selections_endpoint
             if duties_service.selection_proof_config.selections_endpoint {
-                // Using lookahead_slot to determine if it is the first slot of an epoch
-                let is_lookahead_slot_epoch_start = lookahead_slot % S::E::slots_per_epoch() == 0;
+                let pending_duties = relevant_duties
+                    .into_values()
+                    .flatten()
+                    .collect::<Vec<_>>();
 
-                // Call the selection endpoint only at the first slot of an epoch or when it errors
-                if is_lookahead_slot_epoch_start || call_selection_endpoint {
-                    let beacon_committee_selections =
-                        make_beacon_committee_selection(&duties_service, &duties).await;
-
-                    let selections = match beacon_committee_selections {
-                        Ok(selections) => selections,
-                        Err(e) => {
-                            error!(
-                                error = ?e,
-                                "Failed to fetch selection proofs"
-                            );
-                            // If calling the endpoint fails, change to true so that it will retry the next slot
-                            call_selection_endpoint = true;
-                            continue;
-                        }
-                    };
-
-                    for selection in &selections {
-                        // This is a full_selection_proof returned by middleware
-                        let selection_proof =
-                            SelectionProof::from(selection.selection_proof.clone());
-                        selection_hashmap
-                            .insert((selection.validator_index, selection.slot), selection_proof);
-                    }
-                    // Once we have the selection_proof, we don't call the selections_endpoint again
-                    call_selection_endpoint = false;
+                if pending_duties.is_empty() {
+                    continue;
                 }
 
-                for duty in relevant_duties.into_values().flatten() {
+                let beacon_committee_selections =
+                    make_beacon_committee_selection(&duties_service, &pending_duties).await;
+
+                let selections = match beacon_committee_selections {
+                    Ok(selections) => selections,
+                    Err(e) => {
+                        error!(
+                            error = ?e,
+                            "Failed to fetch selection proofs"
+                        );
+                        continue;
+                    }
+                };
+
+                let mut selection_hashmap = selections
+                    .iter()
+                    .map(|selection| {
+                        (
+                            (selection.validator_index, selection.slot),
+                            // This is a full_selection_proof returned by middleware
+                            SelectionProof::from(selection.selection_proof.clone()),
+                        )
+                    })
+                    .collect::<HashMap<_, _>>();
+
+                for duty in pending_duties {
                     let key = (duty.validator_index, duty.slot);
 
                     let result = if let Some(selection_proof) = selection_hashmap.remove(&key) {
