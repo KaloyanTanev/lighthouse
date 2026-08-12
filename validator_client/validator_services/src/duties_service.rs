@@ -1505,6 +1505,10 @@ async fn fill_in_selection_proofs<S: ValidatorStore + 'static, T: SlotClock + 's
                             error = ?e,
                             "Failed to fetch selection proofs"
                         );
+                        // Put the duties back so that the call is retried next slot.
+                        for duty in pending_duties {
+                            duties_by_slot.entry(duty.slot).or_default().push(duty);
+                        }
                         continue;
                     }
                 };
