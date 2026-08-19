@@ -103,6 +103,13 @@ pub struct DutyAndProof {
     pub duty: AttesterData,
     /// This value is only set to `Some` if the proof indicates that the validator is an aggregator.
     pub selection_proof: Option<SelectionProof>,
+    /// Distributed mode only: `true` once the middleware has told us whether this duty is an
+    /// aggregator, making `selection_proof` authoritative. While `false`, aggregator status is
+    /// still unknown, which is distinct from "known not to be an aggregator" -- both leave
+    /// `selection_proof` as `None`.
+    ///
+    /// Unused outside distributed mode, where `selection_proof` is computed locally.
+    pub selection_resolved: bool,
     /// Track which slots we should send subscriptions at for this duty.
     ///
     /// This value is updated after each subscription is successfully sent.
@@ -237,6 +244,7 @@ impl DutyAndProof {
         Self {
             duty,
             selection_proof: None,
+            selection_resolved: false,
             subscription_slots,
         }
     }
@@ -1005,7 +1013,11 @@ async fn poll_beacon_attesters<S: ValidatorStore + 'static, T: SlotClock + 'stat
             })
             .for_each(|(_, duty_and_proof)| {
                 let duty = &duty_and_proof.duty;
-                let is_aggregator = duty_and_proof.selection_proof.is_some();
+                let is_aggregator = duty_and_proof.selection_proof.is_some()
+                    || is_optimistic_aggregator::<S>(
+                        &duties_service.selection_proof_config,
+                        duty_and_proof,
+                    );
 
                 subscriptions.push(BeaconCommitteeSubscription {
                     validator_index: duty.validator_index,
@@ -1315,6 +1327,45 @@ async fn post_validator_duties_attester<S: ValidatorStore, T: SlotClock + 'stati
         .map_err(|e| Error::FailedToDownloadAttesters(e.to_string()))
 }
 
+/// Distributed mode only: whether a subscription should optimistically claim `is_aggregator`.
+///
+/// In distributed mode aggregator status is not known locally -- it depends on the middleware
+/// combining selections across the cluster, which it only guarantees at the start of the duty's own
+/// epoch. For duties in the first `ATTESTATION_SUBSCRIPTION_OFFSETS[0]` slots of an epoch that is
+/// already too late: every subscription for them has been sent by then, so they would all carry
+/// `is_aggregator: false` and BNs that gate aggregate serving on the flag (Lodestar, Grandine)
+/// answer `aggregate_attestation` with a 404 for those slots.
+///
+/// Claiming aggregator status while it is still unknown costs an unnecessary subnet subscription
+/// when the validator turns out not to be an aggregator, but is otherwise harmless: nothing is
+/// signed, and an aggregate is only published if a valid selection proof exists. It is not used
+/// once the middleware has answered (`selection_resolved`), so a satisfied one-epoch-ahead request
+/// avoids it entirely.
+fn is_optimistic_aggregator<S: ValidatorStore>(
+    selection_proof_config: &SelectionProofConfig,
+    duty_and_proof: &DutyAndProof,
+) -> bool {
+    let slots_per_epoch = S::E::slots_per_epoch();
+    selection_proof_config.selections_endpoint
+        && !duty_and_proof.selection_resolved
+        && duty_and_proof.duty.slot % slots_per_epoch < ATTESTATION_SUBSCRIPTION_OFFSETS[0]
+}
+
+/// Distributed mode only: record that the middleware has resolved this duty's aggregator status,
+/// so subscriptions stop optimistically claiming `is_aggregator`.
+fn mark_selection_resolved<S: ValidatorStore>(
+    attesters: &mut RwLockWriteGuard<AttesterMap>,
+    pubkey: &PublicKeyBytes,
+    epoch: Epoch,
+) {
+    if let Some((_, duty_and_proof)) = attesters
+        .get_mut(pubkey)
+        .and_then(|map| map.get_mut(&epoch))
+    {
+        duty_and_proof.selection_resolved = true;
+    }
+}
+
 // Create a helper function here to reduce code duplication for normal and distributed mode
 fn process_duty_and_proof<S: ValidatorStore>(
     attesters: &mut RwLockWriteGuard<AttesterMap>,
@@ -1376,6 +1427,8 @@ fn process_duty_and_proof<S: ValidatorStore>(
             let duty_and_proof = DutyAndProof {
                 duty,
                 selection_proof,
+                // Set by the distributed path via `mark_selection_resolved`; irrelevant otherwise.
+                selection_resolved: false,
                 subscription_slots,
             };
             entry.insert((dependent_root, duty_and_proof));
@@ -1427,9 +1480,8 @@ async fn fill_in_selection_proofs<S: ValidatorStore + 'static, T: SlotClock + 's
     // of selection proofs and insert them into the duties service `attesters` map.
     let slot_clock = &duties_service.slot_clock;
 
-    // Create a HashMap for BeaconCommitteeSelection to match the duty later for distributed case involving middleware
-    let mut selection_hashmap = HashMap::new();
-    let mut call_selection_endpoint = false;
+    // The one-epoch-ahead selections request is attempted at most once per batch.
+    let mut lookahead_selections_attempted = false;
 
     while !duties_by_slot.is_empty() {
         if let Some(duration) = slot_clock.duration_to_next_slot() {
@@ -1446,7 +1498,54 @@ async fn fill_in_selection_proofs<S: ValidatorStore + 'static, T: SlotClock + 's
 
             let lookahead_slot = current_slot + selection_lookahead;
 
-            let relevant_duties = if duties_service.selection_proof_config.parallel_sign {
+            let slots_per_epoch = S::E::slots_per_epoch();
+            let batch_epoch_start_slot = duties_by_slot.keys().next().map(|first_duty_slot| {
+                first_duty_slot
+                    .epoch(slots_per_epoch)
+                    .start_slot(slots_per_epoch)
+            });
+
+            // The middleware only guarantees it can satisfy an aggregated selections request made
+            // at the start of the duties' own epoch, so that call is kept exactly there. On its
+            // own it is too late for the epoch's first `ATTESTATION_SUBSCRIPTION_OFFSETS[0]` slots,
+            // whose beacon committee subscriptions have already gone out carrying
+            // `is_aggregator: false` -- which makes BNs that gate aggregate serving on that flag
+            // (Lodestar, Grandine) 404 `aggregate_attestation` for those slots.
+            //
+            // So a *separate*, optional request is also made once, one epoch ahead: duties are
+            // polled an epoch ahead, so the batch first exists at the start of the preceding epoch
+            // and this fires on the first wake after that. At the start of epoch N that means two
+            // independent requests go out -- the guaranteed one for epoch N, and this optional one
+            // for epoch N+1. The middleware is not guaranteed to satisfy the optional request;
+            // whatever it does return resolves the early slots ahead of their subscriptions, and
+            // anything missing is simply picked up by the guaranteed call.
+            let is_lookahead_selections_call =
+                duties_service.selection_proof_config.selections_endpoint
+                    && !lookahead_selections_attempted
+                    && batch_epoch_start_slot.is_some_and(|epoch_start_slot| {
+                        lookahead_slot < epoch_start_slot
+                            && lookahead_slot + slots_per_epoch >= epoch_start_slot
+                    });
+
+            let relevant_duties = if duties_service.selection_proof_config.selections_endpoint {
+                // Comparing against the batch's epoch start (rather than
+                // `lookahead_slot % slots_per_epoch == 0`) also covers batches whose epoch already
+                // started, e.g. at startup or after a re-org.
+                let guaranteed_selections_call_due = batch_epoch_start_slot
+                    .is_some_and(|epoch_start_slot| lookahead_slot >= epoch_start_slot);
+                if is_lookahead_selections_call {
+                    lookahead_selections_attempted = true;
+                    // The optional early call must not consume the batch: the guaranteed call at
+                    // the start of the duties' own epoch still has to request the whole epoch.
+                    // Work from a clone and leave `duties_by_slot` untouched, so this iteration
+                    // cannot end the loop.
+                    duties_by_slot.clone()
+                } else if guaranteed_selections_call_due {
+                    std::mem::take(&mut duties_by_slot)
+                } else {
+                    BTreeMap::new()
+                }
+            } else if duties_service.selection_proof_config.parallel_sign {
                 // Remove old slot duties and only keep current duties in distributed mode
                 duties_by_slot
                     .remove(&lookahead_slot)
@@ -1471,40 +1570,54 @@ async fn fill_in_selection_proofs<S: ValidatorStore + 'static, T: SlotClock + 's
 
             // for distributed case that uses the selections_endpoint
             if duties_service.selection_proof_config.selections_endpoint {
-                // Using lookahead_slot to determine if it is the first slot of an epoch
-                let is_lookahead_slot_epoch_start = lookahead_slot % S::E::slots_per_epoch() == 0;
+                // Drop duties whose slot has already passed: too late to aggregate for them.
+                let pending_duties = relevant_duties
+                    .into_values()
+                    .flatten()
+                    .filter(|duty| duty.slot >= lookahead_slot)
+                    .collect::<Vec<_>>();
 
-                // Call the selection endpoint only at the first slot of an epoch or when it errors
-                if is_lookahead_slot_epoch_start || call_selection_endpoint {
-                    let beacon_committee_selections =
-                        make_beacon_committee_selection(&duties_service, &duties).await;
-
-                    let selections = match beacon_committee_selections {
-                        Ok(selections) => selections,
-                        Err(e) => {
-                            error!(
-                                error = ?e,
-                                "Failed to fetch selection proofs"
-                            );
-                            // If calling the endpoint fails, change to true so that it will retry the next slot
-                            call_selection_endpoint = true;
-                            continue;
-                        }
-                    };
-
-                    for selection in &selections {
-                        // This is a full_selection_proof returned by middleware
-                        let selection_proof =
-                            SelectionProof::from(selection.selection_proof.clone());
-                        selection_hashmap
-                            .insert((selection.validator_index, selection.slot), selection_proof);
-                    }
-                    // Once we have the selection_proof, we don't call the selections_endpoint again
-                    call_selection_endpoint = false;
+                if pending_duties.is_empty() {
+                    continue;
                 }
 
-                for duty in relevant_duties.into_values().flatten() {
+                let beacon_committee_selections =
+                    make_beacon_committee_selection(&duties_service, &pending_duties).await;
+
+                let selections = match beacon_committee_selections {
+                    Ok(selections) => selections,
+                    Err(e) => {
+                        error!(
+                            error = ?e,
+                            "Failed to fetch selection proofs"
+                        );
+                        if !is_lookahead_selections_call {
+                            // Put the duties back so that the call is retried next slot. The
+                            // optional early call worked from a clone, so its duties are still
+                            // queued and must not be pushed back a second time.
+                            for duty in pending_duties {
+                                duties_by_slot.entry(duty.slot).or_default().push(duty);
+                            }
+                        }
+                        continue;
+                    }
+                };
+
+                let mut selection_hashmap = selections
+                    .iter()
+                    .map(|selection| {
+                        (
+                            (selection.validator_index, selection.slot),
+                            // This is a full_selection_proof returned by middleware
+                            SelectionProof::from(selection.selection_proof.clone()),
+                        )
+                    })
+                    .collect::<HashMap<_, _>>();
+
+                for duty in pending_duties {
                     let key = (duty.validator_index, duty.slot);
+                    let duty_pubkey = duty.pubkey;
+                    let duty_epoch = duty.slot.epoch(slots_per_epoch);
 
                     let result = if let Some(selection_proof) = selection_hashmap.remove(&key) {
                         match selection_proof
@@ -1513,10 +1626,24 @@ async fn fill_in_selection_proofs<S: ValidatorStore + 'static, T: SlotClock + 's
                         {
                             // Aggregator, return the result
                             Ok(true) => Ok((duty, Some(selection_proof))),
-                            // Not an aggregator, do nothing and continue
-                            Ok(false) => continue,
+                            // Not an aggregator. The duty keeps `selection_proof: None`, so record
+                            // that this is now a known answer rather than a pending one.
+                            Ok(false) => {
+                                mark_selection_resolved::<S>(
+                                    &mut duties_service.attesters.write(),
+                                    &duty_pubkey,
+                                    duty_epoch,
+                                );
+                                continue;
+                            }
                             Err(_) => return,
                         }
+                    } else if is_lookahead_selections_call {
+                        // A lookahead request is best-effort: the middleware may not be able to
+                        // aggregate selections a whole epoch ahead. The duty is still queued in
+                        // `duties_by_slot` for the guaranteed call at the start of its own epoch,
+                        // so drop it here rather than recording a failure.
+                        continue;
                     } else {
                         Err(Error::FailedToProduceSelectionProof(
                             ValidatorStoreError::Middleware(format!(
@@ -1536,6 +1663,8 @@ async fn fill_in_selection_proofs<S: ValidatorStore + 'static, T: SlotClock + 's
                     ) {
                         return;
                     }
+                    // The middleware answered for this duty, so its aggregator status is settled.
+                    mark_selection_resolved::<S>(&mut attesters, &duty_pubkey, duty_epoch);
                 }
             }
             // For distributed case that uses parallel_sign
